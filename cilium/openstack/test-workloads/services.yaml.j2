@@ -1,0 +1,23 @@
+{% for name, role, pin, policy in [
+ ('web', 'web', '', 'Cluster'),
+ ('local-1', 'web', '1', 'Local'),
+ ('local-2', 'web', '2', 'Local'),
+ ('pinned', 'web', '1', 'Cluster'),
+ ('host-web', 'host-web', '1', 'Cluster')] %}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ name }}
+spec:
+  type: NodePort
+  externalTrafficPolicy: {{ policy }}
+  selector:
+    role: {{ role }}
+{% if pin %}
+    pin: "{{ pin }}"
+{% endif %}
+  ports:
+    - port: 80
+      targetPort: {{ 18081 if role == 'host-web' else 8080 }}
+{% endfor %}

@@ -1,0 +1,63 @@
+---
+# Run from the controller with the Terraform state produced by terraform.
+- name: Load the two DevStack nodes
+  hosts: localhost
+  vars_files: [config.local.yaml]
+  any_errors_fatal: true
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Read only the Terraform nodes output
+      command: terraform output -json nodes
+      environment:
+        TF_CLI_CONFIG_FILE: "{{ playbook_dir }}/terraform/terraform.rc"
+      args:
+        chdir: "{{ playbook_dir }}/terraform"
+      changed_when: false
+      check_mode: false
+      register: tf_nodes
+
+    - name: Check the Terraform inventory
+      assert:
+        that:
+          - (tf_nodes.stdout | from_json | list | sort) == ['k8s-master', 'k8s-worker']
+        fail_msg: "Check terraform output nodes in terraform."
+
+
+    - name: Connect through the DevStack SSH jump host
+      add_host:
+        name: "{{ item.key }}"
+        groups:
+          - k8s_openstack
+          - "{{ item.key | replace('-', '_') }}"
+        ansible_user: ubuntu
+        ansible_host: "{{ item.value.floating_ip }}"
+        ansible_ssh_private_key_file: "{{ lab.ssh_private_key | expanduser }}"
+        ansible_ssh_common_args: "-o ProxyJump={{ lab.devstack_cloud_eip }} -o StrictHostKeyChecking=accept-new"
+        ansible_python_interpreter: /usr/bin/python3
+        expected_fixed_ip: "{{ item.value.fixed_ip }}"
+        expected_uuid: "{{ item.value.server_id }}"
+        registry_repo: "{{ lab.cilium_repo }}"
+        registry_tag: "{{ lab.cilium_tag }}"
+        keystone_url: "http://{{ lab.devstack_cloud_ip }}/identity/v3"
+      loop: "{{ tf_nodes.stdout | from_json | dict2items }}"
+
+- name: Verify instance identity before configuring the nodes
+  hosts: k8s_openstack
+  vars_files: [config.local.yaml]
+  any_errors_fatal: true
+  tasks:
+    - name: Read OpenStack instance metadata
+      uri:
+        url: http://169.254.169.254/openstack/latest/meta_data.json
+        return_content: true
+        use_proxy: false
+      check_mode: false
+      register: instance_metadata
+
+    - name: Match Terraform identity and primary IPv4 address
+      assert:
+        that:
+          - (instance_metadata.content | from_json).uuid == expected_uuid
+          - ansible_default_ipv4.address == expected_fixed_ip
+          - ansible_default_ipv4.gateway == lab.gateway

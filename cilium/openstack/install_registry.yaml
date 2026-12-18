@@ -1,0 +1,187 @@
+---
+# On the controller: ansible-playbook -i localhost, install_registry.yaml [-e push_images=true]
+- name: Select the DevStack host
+  hosts: localhost
+  vars_files: [config.local.yaml]
+  connection: local
+  gather_facts: false
+  tasks:
+    - add_host:
+        name: registry-host
+        ansible_host: "{{ lab.devstack_cloud_eip }}"
+        ansible_user: "{{ lab.devstack_ssh_user }}"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=yes"
+        ansible_python_interpreter: /usr/bin/python3
+
+- name: Install the anonymous HTTP registry on the DevStack host
+  hosts: registry-host
+  become: true
+  vars_files: [config.local.yaml]
+  any_errors_fatal: true
+  gather_facts: false
+  tasks:
+    - name: Check the host and binary version
+      shell: |
+        set -e
+        test "$(uname -m)" = x86_64
+        ip -4 addr show dev br-ex | grep -Fq {{ ('inet ' ~ lab.devstack_bridge_ip ~ '/') | quote }}
+        if test -x /usr/local/bin/registry; then /usr/local/bin/registry --version; fi
+      changed_when: false
+      register: binary
+
+    - name: Install upstream Distribution 3.1.4
+      when: not binary.stdout.endswith(' 3.1.4')
+      block:
+        - name: Download the verified amd64 release
+          get_url:
+            url: https://github.com/distribution/distribution/releases/download/v3.1.4/registry_3.1.4_linux_amd64.tar.gz
+            dest: /var/cache/registry_3.1.4_linux_amd64.tar.gz
+            checksum: sha256:e8bca42afb26203cab3c82dff2fafdc043d8d7e58e01171fa1726162a4f7d24e
+            timeout: 120
+          register: release
+          until: release is succeeded
+          retries: 3
+          delay: 5
+        - name: Install only the registry executable
+          command: tar -xzf /var/cache/registry_3.1.4_linux_amd64.tar.gz -C /usr/local/bin --no-same-owner registry
+          notify: Restart registry
+
+    - file:
+        path: /etc/registry
+        state: directory
+        mode: '0755'
+
+    - name: Listen on all interfaces without TLS or authentication
+      copy:
+        dest: /etc/registry/config.yml
+        mode: '0644'
+        content: |
+          version: 0.1
+          storage:
+            filesystem:
+              rootdirectory: /var/lib/registry
+          http:
+            addr: ":5000"
+      notify: Restart registry
+
+    - name: Allow only local traffic and the two DevStack node floating IPs
+      copy:
+        dest: /etc/systemd/system/registry.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=DevStack image registry
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          DynamicUser=yes
+          StateDirectory=registry
+          ExecStart=/usr/local/bin/registry serve /etc/registry/config.yml
+          Restart=on-failure
+          RestartSec=10
+          NoNewPrivileges=yes
+          ProtectSystem=strict
+          ProtectHome=yes
+          PrivateTmp=yes
+          IPAddressDeny=any
+          IPAddressAllow=localhost {{ lab.devstack_cloud_ip }}/32 {{ lab.devstack_bridge_ip }}/32 {{ lab.nodes['k8s-master'].floating }}/32 {{ lab.nodes['k8s-worker'].floating }}/32
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart registry
+
+    - meta: flush_handlers
+    - systemd:
+        name: registry
+        enabled: true
+        state: started
+
+    - name: Check anonymous HTTP access
+      uri:
+        url: http://127.0.0.1:5000/v2/
+        use_proxy: false
+      register: health
+      until: health.status == 200
+      retries: 5
+      delay: 2
+  handlers:
+    - name: Restart registry
+      systemd:
+        name: registry
+        daemon_reload: true
+        state: restarted
+
+- import_playbook: nodes.yaml
+
+- name: Enable HTTP registry lookups in containerd 2.2, worker first
+  hosts: k8s_openstack
+  vars_files: [config.local.yaml]
+  order: reverse_sorted
+  serial: 1
+  any_errors_fatal: true
+  become: true
+  gather_facts: false
+  vars:
+    registry_addr: '{{ lab.devstack_bridge_ip }}:5000'
+  tasks:
+    - import_tasks: registry_client.yaml
+
+    - meta: flush_handlers
+
+    - name: Wait for the container runtime
+      command: crictl -r unix:///run/containerd/containerd.sock info
+      register: runtime
+      until: runtime.rc == 0
+      retries: 10
+      delay: 3
+      changed_when: false
+
+  handlers:
+    - name: restart containerd
+      systemd:
+        name: containerd
+        state: restarted
+
+- name: Mirror images from master and verify on worker
+  hosts: k8s_openstack
+  vars_files: [config.local.yaml]
+  any_errors_fatal: true
+  become: true
+  gather_facts: false
+  vars:
+    registry_addr: '{{ lab.devstack_bridge_ip }}:5000'
+    # kubeadm v1.28.2 uses pause 3.9, containerd 2.2 uses 3.10.
+    mirror_images:
+      - registry.aliyuncs.com/google_containers/kube-apiserver:v1.28.2
+      - registry.aliyuncs.com/google_containers/kube-controller-manager:v1.28.2
+      - registry.aliyuncs.com/google_containers/kube-scheduler:v1.28.2
+      - registry.aliyuncs.com/google_containers/kube-proxy:v1.28.2
+      - registry.aliyuncs.com/google_containers/etcd:3.5.9-0
+      - registry.aliyuncs.com/google_containers/coredns:v1.10.1
+      - registry.aliyuncs.com/google_containers/pause:3.9
+      - registry.aliyuncs.com/google_containers/pause:3.10
+      - "{{ registry_repo }}/cilium:{{ registry_tag }}"
+      - "{{ registry_repo }}/operator-multicloud:{{ registry_tag }}"
+  tasks:
+    - name: Push the master image for linux/amd64 without changing the source tag
+      when: push_images | default(false) | bool and inventory_hostname == 'k8s-master'
+      command:
+        argv:
+          - ctr
+          - -n
+          - k8s.io
+          - images
+          - push
+          - --local
+          - --plain-http
+          - --platform
+          - linux/amd64
+          - "{{ registry_addr }}/{{ item.split('/', 1)[1] }}"
+          - "{{ item }}"
+      loop: "{{ mirror_images }}"
+
+    - name: Verify anonymous pulls through the worker CRI
+      when: push_images | default(false) | bool and inventory_hostname == 'k8s-worker'
+      command: "crictl -r unix:///run/containerd/containerd.sock pull {{ registry_addr }}/{{ item.split('/', 1)[1] }}"
+      loop: "{{ mirror_images }}"

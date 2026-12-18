@@ -1,0 +1,49 @@
+{% for node in targets %}
+{% set idx = loop.index %}
+{% for role in ['web', 'client', 'host-client', 'host-web'] %}
+{% if role != 'host-web' or idx == 1 %}
+{% set host = role.startswith('host-') %}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ role }}-{{ idx }}
+  labels: {role: {{ role }}, pin: "{{ idx }}"}
+spec:
+  nodeName: {{ node }}
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 2
+{% if host %}
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+{% endif %}
+  containers:
+    - name: tool
+      image: {{ test_image }}
+      imagePullPolicy: IfNotPresent
+{% if role.endswith('client') %}
+      command: ["sleep", "infinity"]
+{% else %}
+      command:
+        - sh
+        - -ec
+        - |
+          cat >/tmp/test.conf <<'CONF'
+          events {}
+          http {
+            access_log off;
+            server {
+              listen {{ 18081 if host else 8080 }};
+              location / { return 200 "{{ role }}-{{ idx }} $remote_addr"; }
+            }
+          }
+          CONF
+          exec nginx -g 'daemon off;' -c /tmp/test.conf
+      readinessProbe:
+        tcpSocket:
+          port: {{ 18081 if host else 8080 }}
+        periodSeconds: 2
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endfor %}

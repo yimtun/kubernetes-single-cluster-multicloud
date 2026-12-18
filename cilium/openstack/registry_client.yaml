@@ -1,0 +1,29 @@
+---
+- name: Verify access through the DevStack network
+  uri:
+    url: "http://{{ registry_addr }}/v2/"
+    use_proxy: false
+
+- name: Create a registry-specific containerd directory
+  file:
+    path: "/etc/containerd/certs.d/{{ registry_addr }}"
+    state: directory
+    mode: '0755'
+
+- name: Enable HTTP only for this registry
+  copy:
+    dest: "/etc/containerd/certs.d/{{ registry_addr }}/hosts.toml"
+    mode: '0644'
+    content: |
+      server = "http://{{ registry_addr }}"
+      [host."http://{{ registry_addr }}"]
+        capabilities = ["pull", "resolve", "push"]
+
+- name: Use the local CRI pull path so containerd honors per-host HTTP settings
+  replace:
+    path: /etc/containerd/config.toml
+    regexp: '^( +)use_local_image_pull = false$'
+    replace: '\g<1>use_local_image_pull = true'
+    backup: true
+    validate: /usr/bin/containerd --config %s config dump
+  notify: restart containerd

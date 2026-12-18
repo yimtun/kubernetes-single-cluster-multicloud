@@ -1,0 +1,6 @@
+.terraform/
+*.tfstate*
+*.tfplan
+*.tfvars*
+crash*.log
+inventory.local.json

@@ -1,0 +1,130 @@
+---
+- import_playbook: nodes.yaml
+
+- name: Switch the existing cluster to Cilium service handling
+  hosts: k8s_openstack
+  vars_files: [config.local.yaml]
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  vars:
+    master: "{{ groups['k8s_master'][0] }}"
+    api: "{{ hostvars[master].expected_fixed_ip }}"
+    proxy_image: registry.aliyuncs.com/google_containers/kube-proxy:v1.28.2
+    upgrade: >-
+      helm upgrade cilium cilium/cilium -n kube-system --version 1.19.0
+      --reuse-values --set kubeProxyReplacement=true
+      --set k8sServiceHost={{ api }} --set k8sServicePort=6443
+      --set rollOutCiliumPods=true
+    check_service: curl --noproxy '*' -kfsS --max-time 10 https://{{ api_service.stdout }}/readyz
+  tasks:
+    - name: Discover the Kubernetes service address
+      command: kubectl -n default get service kubernetes -o jsonpath={.spec.clusterIP}
+      delegate_to: "{{ master }}"
+      run_once: true
+      check_mode: false
+      changed_when: false
+      register: api_service
+
+    - name: Verify the API service from each node
+      command: "{{ check_service }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Detect kube-proxy iptables rules
+      shell: iptables-save -t nat | grep -c '^:KUBE-SERVICES '
+      changed_when: false
+      check_mode: false
+      failed_when: rules.rc not in [0, 1]
+      register: rules
+
+    - name: Check cluster membership, proxy image and installed Helm release
+      when: inventory_hostname == master
+      shell: |
+        set -eu
+        test "$(kubectl get nodes -o name | sort)" = "$(printf 'node/k8s-master\nnode/k8s-worker')"
+        kubectl wait node --all --for=condition=Ready --timeout=30s >/dev/null
+        helm list -n kube-system -o json | python3 -c 'import json,sys; assert any(x["chart"]=="cilium-1.19.0" and x["name"]=="cilium" for x in json.load(sys.stdin))'
+        helm get values cilium -n kube-system -o json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ipam"]["mode"]=="multicloud" and d["k8sServiceHost"]=="{{ api }}" and str(d["k8sServicePort"])=="6443"'
+        kubectl -n kube-system get ds kube-proxy --ignore-not-found -o jsonpath='{.spec.template.spec.containers[0].image}'
+      register: cluster
+      changed_when: false
+      check_mode: false
+
+    - name: Check the cleanup image on each node
+      when: hostvars[master].cluster.stdout != '' or rules.stdout != '0'
+      shell: ctr -n k8s.io images ls -q | grep -Fx '{{ proxy_image }}'
+      changed_when: false
+      check_mode: false
+
+    - name: Verify the Helm upgrade without applying it
+      when: inventory_hostname == master
+      shell: |
+        set -eu
+        image=$(kubectl -n kube-system get ds kube-proxy --ignore-not-found -o jsonpath='{.spec.template.spec.containers[0].image}')
+        test -z "$image" || test "$image" = '{{ proxy_image }}'
+        {{ upgrade }} --dry-run >/dev/null
+      changed_when: false
+      check_mode: false
+
+    - name: Migrate only on explicit request
+      when: migrate | default(false) | bool and not ansible_check_mode
+      block:
+        - name: Save rollback files and enable Cilium replacement
+          when: inventory_hostname == master
+          shell: |
+            set -eu
+            if [ "$(kubectl -n kube-system get cm cilium-config -o jsonpath='{.data.kube-proxy-replacement}')" != true ]; then
+              backup=$(mktemp -d /root/kpr-lab.XXXXXX)
+              echo "$backup"
+              kubectl -n kube-system get ds/kube-proxy cm/kube-proxy -o yaml > "$backup/proxy.yaml"
+              helm history cilium -n kube-system > "$backup/history"
+              {{ upgrade }}
+            fi
+            kubectl -n kube-system patch deployment cilium-operator --type=json               -p='[{"op":"replace","path":"/spec/template/spec/containers/0/command/0","value":"cilium-operator-multicloud"}]'
+            kubectl -n kube-system rollout status deployment/cilium-operator --timeout=300s
+            kubectl -n kube-system rollout status ds/cilium --timeout=300s
+
+        - name: Require both agents to report active replacement before removing kube-proxy
+          when: inventory_hostname == master
+          shell: |
+            set -eu
+            agents=$(kubectl -n kube-system get pods -l k8s-app=cilium -o name)
+            test "$(echo "$agents" | wc -l)" -eq 2
+            for pod in $agents; do
+              kubectl -n kube-system exec "$pod" -c cilium-agent -- cilium-dbg status |
+                grep -E '^KubeProxyReplacement:[[:space:]]+True'
+            done
+          register: agents
+          until: agents.rc == 0
+          retries: 15
+          delay: 5
+          changed_when: false
+
+        - name: Remove kube-proxy and wait for its pods to stop
+          when: inventory_hostname == master
+          command: kubectl -n kube-system delete ds/kube-proxy cm/kube-proxy --ignore-not-found --cascade=foreground --wait --timeout=180s
+
+        - name: Clean up kube-proxy rules using its own binary
+          when: rules.stdout != '0'
+          command: >-
+            ctr -n k8s.io run --rm --privileged --net-host
+            {{ proxy_image }} kpr-lab-cleanup /usr/local/bin/kube-proxy --cleanup
+
+        - name: Verify API service access after cleanup
+          command: "{{ check_service }}"
+          register: service
+          until: service.rc == 0
+          retries: 10
+          delay: 3
+          changed_when: false
+
+        - name: Check cluster and DNS readiness
+          when: inventory_hostname == master
+          shell: |
+            set -eu
+            kubectl wait node --all --for=condition=Ready --timeout=120s
+            kubectl -n kube-system rollout status deployment/coredns --timeout=180s
+          changed_when: false

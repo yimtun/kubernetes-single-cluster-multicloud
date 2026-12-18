@@ -1,0 +1,82 @@
+---
+- import_playbook: nodes.yaml
+  tags: [always]
+
+- name: Manage the local network test suite
+  hosts: k8s_master
+  vars_files: [config.local.yaml]
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    suite: cni-test-openstack
+    test_image: "{{ lab.devstack_bridge_ip }}:5000/{{ lab.test_image }}"
+    targets: [k8s-master, k8s-worker]
+  tasks:
+    - name: Check namespace ownership
+      tags: [always]
+      command: kubectl get ns {{ suite }} --ignore-not-found -o json
+      changed_when: false
+      register: namespace
+
+    - name: Refuse to modify an unrelated namespace
+      tags: [always]
+      assert:
+        that:
+          - namespace.stdout == '' or (namespace.stdout | from_json).metadata.labels.get('suite') == suite
+
+    - name: Delete only the test namespace
+      tags: [never, teardown]
+      when: namespace.stdout != ''
+      command: kubectl delete namespace {{ suite }} --timeout=120s
+
+    - name: Deploy test workloads
+      tags: [verify]
+      block:
+        - name: Create the dedicated namespace
+          when: namespace.stdout == ''
+          command: kubectl create -f -
+          args:
+            stdin: |
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: {{ suite }}
+                labels: {suite: {{ suite }}}
+
+        - name: Apply pinned workloads and services
+          command: kubectl -n {{ suite }} apply -f -
+          args:
+            stdin: "{{ lookup('template', 'test-workloads/' + item) }}"
+          loop: [pods.yaml.j2, services.yaml.j2]
+          register: applied
+          changed_when: "'created' in applied.stdout or 'configured' in applied.stdout"
+
+        - name: Wait for clients and HTTP servers
+          command: kubectl -n {{ suite }} wait pod --all --for=condition=Ready --timeout=180s
+          changed_when: false
+
+        - name: Read test topology
+          command: kubectl -n {{ suite }} get pods,svc -o wide
+          register: topology
+          changed_when: false
+        - debug:
+            var: topology.stdout_lines
+
+- name: Run the matrix on the controller
+  hosts: localhost
+  vars_files: [config.local.yaml]
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Verify service paths and source IPs from the controller
+      tags: [never, verify]
+      command: python3 -B {{ playbook_dir }}/test-workloads/verify.py
+      changed_when: false
+      register: results
+      failed_when: false
+
+    - name: Report all checks and propagate failures
+      tags: [never, verify]
+      debug:
+        msg: "{{ results.stdout_lines + results.stderr_lines }}"
+      failed_when: results.rc != 0

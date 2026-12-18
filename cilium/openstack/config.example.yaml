@@ -1,0 +1,25 @@
+# Copy to config.local.yaml. Keep passwords outside this file.
+lab:
+  devstack_cloud_eip: 203.0.113.10
+  devstack_cloud_ip: 192.0.2.10
+  devstack_bridge_ip: 198.51.100.1
+  devstack_ssh_user: root
+  ssh_private_key: ~/.ssh/id_ed25519
+  username: lab-user
+  project: lab-project
+  domain_id: default
+  region: RegionOne
+  network: public
+  flavor: ds4G
+  image: ubuntu-22.04
+  cidr: 10.20.0.0/24
+  gateway: 10.20.0.1
+  dns: 1.1.1.1
+  service_cidr: 10.96.0.0/24
+  nodes:
+    k8s-master: {ip: 10.20.0.10, floating: 198.51.100.10}
+    k8s-worker: {ip: 10.20.0.11, floating: 198.51.100.11}
+    k8s-external: {ip: 10.20.0.12, floating: 198.51.100.12}
+  cilium_repo: registry.example.org/multicloud
+  cilium_tag: multicloud-example
+  test_image: tool/ubuntu:2204-tool

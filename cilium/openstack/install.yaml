@@ -1,0 +1,46 @@
+---
+- import_playbook: nodes.yaml
+
+- name: Select the local registry for cluster images
+  hosts: k8s_openstack
+  vars_files: [config.local.yaml]
+  gather_facts: false
+  tasks:
+    - set_fact:
+        registry_addr: '{{ lab.devstack_bridge_ip }}:5000'
+        registry_repo: '{{ lab.devstack_bridge_ip }}:5000/{{ lab.cilium_repo.split("/", 1)[1] }}'
+        kube_image_repo: '{{ lab.devstack_bridge_ip }}:5000/google_containers'
+      when: use_local_registry | default(false) | bool
+
+- name: Check the installation mode
+  hosts: k8s_master
+  vars_files: [config.local.yaml]
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require the DevStack secret for installation
+      assert:
+        that: lookup('env', 'OS_PASSWORD') | length > 0
+        fail_msg: Run source .env before installation.
+
+    - name: Check for an existing cluster
+      become: true
+      stat:
+        path: /etc/kubernetes/admin.conf
+      register: admin_conf
+
+    - name: Check the current kube-proxy mode
+      when: admin_conf.stat.exists
+      command: kubectl -n kube-system get ds kube-proxy --ignore-not-found -o name
+      changed_when: false
+      register: proxy_ds
+
+    - name: Require an explicit migration for an existing cluster
+      when: admin_conf.stat.exists
+      assert:
+        that: (proxy_ds.stdout == '') == (kube_proxy_replacement | default(true) | bool)
+        fail_msg: Use migrate.yaml to switch an existing kube-proxy cluster.
+
+- import_playbook: install_k8s.yaml
+  vars:
+    enable_kpr: "{{ kube_proxy_replacement | default(true) | bool }}"
